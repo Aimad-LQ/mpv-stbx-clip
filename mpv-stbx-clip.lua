@@ -558,7 +558,22 @@ local function run_cut_in_bg(
         ensure_dir_exists(dir)
         local raw_title = mp.get_property("media-title") or "web_video"
         base_name = raw_title:gsub('[\\/:*?"<>|]', "_"):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-        ext = "mp4"
+        local clean_url_path = in_path:gsub("[?#].*$", "")
+        local url_ext = clean_url_path:match("%.([%a%d]+)$")
+        local known_url_exts =
+            { mkv = true, mp4 = true, webm = true, mov = true, avi = true, ts = true, flv = true, m4v = true }
+        if url_ext and known_url_exts[url_ext:lower()] then
+            ext = url_ext:lower()
+        else
+            local ffmt = (mp.get_property("file-format") or ""):lower()
+            if ffmt:find("matroska", 1, true) then
+                ext = "mkv"
+            elseif ffmt:find("webm", 1, true) then
+                ext = "webm"
+            else
+                ext = "mp4"
+            end
+        end
     else
         dir, fname = utils.split_path(in_path)
         base_name = fname:match("(.+)%.[^%.]+$") or fname
@@ -695,12 +710,58 @@ local function run_cut_in_bg(
             end
         end
 
+        local mp4_safe_audio = { aac = true, mp3 = true, ac3 = true, eac3 = true, alac = true }
+        local mp4_safe_video = { h264 = true, hevc = true, av1 = true, mpeg4 = true }
+        local active_vcodec = (mp.get_property("current-tracks/video/codec") or mp.get_property("video-format") or ""):lower()
+        local has_known_audio = false
+        local all_audio_mp4_safe = true
+        local track_list = mp.get_property_native("track-list") or {}
+        for _, tr in ipairs(track_list) do
+            if tr.type == "video" and active_vcodec == "" and tr.codec then
+                active_vcodec = tr.codec:lower()
+            elseif tr.type == "audio" and not tr.external and tr.codec then
+                has_known_audio = true
+                if not mp4_safe_audio[tr.codec:lower()] then
+                    all_audio_mp4_safe = false
+                end
+            end
+        end
+        if not has_known_audio then
+            local ac = (mp.get_property("current-tracks/audio/codec") or mp.get_property("audio-codec-name") or ""):lower()
+            if ac ~= "" then
+                has_known_audio = true
+                all_audio_mp4_safe = (mp4_safe_audio[ac] == true)
+            end
+        end
+
+        local function is_audio_copy_safe(target_ext)
+            local o = target_ext:lower()
+            if o == "mkv" or o == "mka" then
+                return true
+            end
+            if o == "mp4" or o == "mov" or o == "m4v" or o == "m4a" then
+                if has_known_audio then
+                    return all_audio_mp4_safe
+                end
+                return o == ext:lower() or (o == "m4a" and ext:lower() == "mp4")
+            end
+            return o == ext:lower()
+        end
+
+        local function is_video_copy_safe(target_ext)
+            local o = target_ext:lower()
+            if o == ext:lower() or o == "mkv" then
+                return true
+            end
+            if o == "mp4" or o == "mov" or o == "m4v" then
+                return active_vcodec ~= "" and mp4_safe_video[active_vcodec] == true
+            end
+            return false
+        end
+
         if mode == "audio" then
             table.insert(args, "-vn")
-            if
-                can_stream_copy
-                and (out_ext:lower() == ext:lower() or (out_ext:lower() == "m4a" and ext:lower() == "mp4"))
-            then
+            if can_stream_copy and is_audio_copy_safe(out_ext) then
                 table.insert(args, "-c:a")
                 table.insert(args, "copy")
             else
@@ -713,7 +774,7 @@ local function run_cut_in_bg(
             end
         elseif mode == "video" then
             table.insert(args, "-an")
-            if can_stream_copy and (out_ext:lower() == ext:lower()) then
+            if can_stream_copy and is_video_copy_safe(out_ext) then
                 table.insert(args, "-c:v")
                 table.insert(args, "copy")
                 table.insert(args, "-avoid_negative_ts")
@@ -722,18 +783,25 @@ local function run_cut_in_bg(
                 append_video_encode_args(args, v_encoder, preset, is_gpu, final_vf)
             end
         else -- normal or exact mode
-            if can_stream_copy and (out_ext:lower() == ext:lower()) then
+            if can_stream_copy and is_video_copy_safe(out_ext) and is_audio_copy_safe(out_ext) then
                 table.insert(args, "-c")
                 table.insert(args, "copy")
-                if not opts.copy_subtitles then
+                if not opts.copy_subtitles or out_ext:lower() ~= ext:lower() then
                     table.insert(args, "-sn")
                 end
                 table.insert(args, "-avoid_negative_ts")
                 table.insert(args, "make_zero")
             else
-                append_video_encode_args(args, v_encoder, preset, is_gpu, final_vf)
+                if can_stream_copy and is_video_copy_safe(out_ext) then
+                    table.insert(args, "-c:v")
+                    table.insert(args, "copy")
+                    table.insert(args, "-avoid_negative_ts")
+                    table.insert(args, "make_zero")
+                else
+                    append_video_encode_args(args, v_encoder, preset, is_gpu, final_vf)
+                end
 
-                if (out_ext:lower() == ext:lower()) or (out_ext:lower() == "mp4" or out_ext:lower() == "mkv") then
+                if is_audio_copy_safe(out_ext) then
                     table.insert(args, "-c:a")
                     table.insert(args, "copy")
                 else
@@ -1076,6 +1144,7 @@ local function toggle_chapters()
     if showing_external then
         mp.set_property_native("chapter-list", orig_chapters or {})
         showing_external = false
+        mp.set_property_bool("user-data/stbx/external-bookmarks-active", false)
         mp.osd_message("Previewing: Internal Chapters", 2)
     else
         local base_path = get_bookmark_base_path(in_path)
@@ -1092,6 +1161,7 @@ local function toggle_chapters()
         if ext_chaps and #ext_chaps > 0 then
             mp.set_property_native("chapter-list", ext_chaps)
             showing_external = true
+            mp.set_property_bool("user-data/stbx/external-bookmarks-active", true)
             mp.osd_message("Previewing: External Bookmarks (" .. #ext_chaps .. ")", 2)
         else
             mp.osd_message("No external bookmarks found", 2)
@@ -1362,6 +1432,18 @@ mp.add_key_binding(nil, "save_full", save_full_video)
 
 -- Reset file-specific state when a new file loads
 mp.register_event("file-loaded", function()
-    orig_chapters = get_filtered_chapters(mp.get_property_native("chapter-list") or {})
-    showing_external = false
+    if not mp.get_property_bool("user-data/stbx/external-bookmarks-active", false) then
+        orig_chapters = get_filtered_chapters(mp.get_property_native("chapter-list") or {})
+        showing_external = false
+    else
+        showing_external = true
+    end
+end)
+
+mp.observe_property("user-data/stbx/external-bookmarks-active", "bool", function(_, active)
+    if active == true then
+        showing_external = true
+    elseif active == false then
+        showing_external = false
+    end
 end)
